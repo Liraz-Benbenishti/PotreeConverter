@@ -2,6 +2,9 @@
 #include <iostream>
 #include <filesystem>
 #include <unordered_map>
+#include <deque>
+#include <future>
+#include <fstream>
 #include <thread>
 #include <mutex>
 #include <memory>
@@ -25,6 +28,7 @@
 #include "PotreeConverter.h"
 #include "logger.h"
 #include "brotli/encode.h"
+#include "brotli/decode.h"
 
 using json = nlohmann::json;
 
@@ -55,6 +59,9 @@ namespace chunker_countsort_laszip {
 
 	int maxPointsPerChunk = 5'000'000;
 	int gridSize = 128;
+	// chunks larger than this are split by running the count and distribute passes on them, see splitLargeChunks().
+	// the indexer sorts the points of a chunk in a 2 GB buffer.
+	constexpr int64_t maxChunkBytes = 1'500'000'000;
 	mutex mtx_attributes;
 
 	struct Point {
@@ -120,6 +127,97 @@ namespace chunker_countsort_laszip {
 		return id;
 	}
 
+	// a chunk of a previous distribute pass. It holds raw points in the output attribute format,
+	// either as they are (.bin) or in brotli-compressed batches (.br), see addBuckets().
+	bool isChunkFile(string path) {
+		return iEndsWith(path, ".bin") || iEndsWith(path, ".br");
+	}
+
+	// a part of a chunk file that can be read on its own, with up to 1M points
+	struct ChunkBatch {
+		int64_t firstByte = 0;
+		int64_t numBytes = 0;
+		int64_t numPoints = 0;
+	};
+
+	vector<ChunkBatch> getChunkBatches(string path, int64_t bpp) {
+		constexpr int64_t maxPoints = 1'000'000;
+
+		vector<ChunkBatch> batches;
+		int64_t fileSize = fs::file_size(path);
+
+		if (iEndsWith(path, ".bin")) {
+			for (int64_t firstByte = 0; firstByte < fileSize; firstByte += maxPoints * bpp) {
+				int64_t numBytes = std::min(maxPoints * bpp, fileSize - firstByte);
+
+				batches.push_back({firstByte, numBytes, numBytes / bpp});
+			}
+
+			return batches;
+		}
+
+		// each compressed batch starts with its uncompressed and compressed size
+		std::ifstream file(path, std::ios::binary);
+		int64_t firstByte = 0;
+
+		while (firstByte < fileSize) {
+			uint64_t sizes[2] = {0, 0};
+			file.seekg(firstByte);
+			file.read(reinterpret_cast<char*>(sizes), sizeof(sizes));
+
+			int64_t numBytes = sizeof(sizes) + sizes[1];
+			int64_t numPoints = sizes[0] / bpp;
+
+			if (!file || firstByte + numBytes > fileSize) {
+				logger::ERROR("failed to read chunk " + path);
+				exit(123);
+			}
+
+			if (batches.empty() || batches.back().numPoints + numPoints > maxPoints) {
+				batches.push_back({firstByte, 0, 0});
+			}
+
+			batches.back().numBytes += numBytes;
+			batches.back().numPoints += numPoints;
+			firstByte += numBytes;
+		}
+
+		return batches;
+	}
+
+	// target must have space for batch.numPoints points
+	void readChunkBatch(string path, ChunkBatch batch, int64_t bpp, uint8_t* target) {
+
+		bool isCompressed = iEndsWith(path, ".br");
+		vector<uint8_t> compressed(isCompressed ? batch.numBytes : 0);
+
+		std::ifstream file(path, std::ios::binary);
+		file.seekg(batch.firstByte);
+		file.read(reinterpret_cast<char*>(isCompressed ? compressed.data() : target), batch.numBytes);
+
+		bool success = bool(file);
+		int64_t targetSize = batch.numPoints * bpp;
+		int64_t targetOffset = 0;
+
+		for (int64_t offset = 0; success && offset < int64_t(compressed.size());) {
+			uint64_t sizes[2];
+			memcpy(sizes, compressed.data() + offset, sizeof(sizes));
+			offset += sizeof(sizes);
+
+			size_t decodedSize = targetSize - targetOffset;
+			auto result = BrotliDecoderDecompress(sizes[1], compressed.data() + offset, &decodedSize, target + targetOffset);
+			success = result == BROTLI_DECODER_RESULT_SUCCESS && decodedSize == sizes[0];
+
+			offset += sizes[1];
+			targetOffset += decodedSize;
+		}
+
+		if (!success) {
+			logger::ERROR("failed to read chunk " + path);
+			exit(123);
+		}
+	}
+
 	template<class T>
 	double asDouble(uint8_t* data) {
 		T value = reinterpret_cast<T*>(data)[0];
@@ -158,6 +256,7 @@ namespace chunker_countsort_laszip {
 			Vector3 offset;
 			Vector3 min;
 			Vector3 max;
+			ChunkBatch chunkBatch;
 		};
 
 		auto processor = [gridSize, &grid, tStart, &state, &outputAttributes, monitor](shared_ptr<Task> task){
@@ -193,8 +292,13 @@ namespace chunker_countsort_laszip {
 				bufferSize = numBytes;
 			}
 
+			bool isChunk = isChunkFile(path);
+			uint8_t* chunkData = reinterpret_cast<uint8_t*>(buffer.get());
+
 			laszip_POINTER laszip_reader;
-			{
+			if (isChunk) {
+				readChunkBatch(path, task->chunkBatch, bpp, chunkData);
+			} else {
 				laszip_BOOL is_compressed = iEndsWith(path, ".laz") ? 1 : 0;
 				laszip_BOOL request_reader = 1;
 
@@ -224,18 +328,33 @@ namespace chunker_countsort_laszip {
 			for (int i = 0; i < numToRead; i++) {
 				int64_t pointOffset = i * bpp;
 
-				laszip_read_point(laszip_reader);
-				laszip_get_coordinates(laszip_reader, coordinates);
+				double x, y, z;
+				int32_t X, Y, Z;
+
+				if (isChunk) {
+					// chunk points already hold the integer coordinates of the output scale/offset
+					memcpy(&X, chunkData + pointOffset + 0, 4);
+					memcpy(&Y, chunkData + pointOffset + 4, 4);
+					memcpy(&Z, chunkData + pointOffset + 8, 4);
+
+					x = double(X) * posScale.x + posOffset.x;
+					y = double(Y) * posScale.y + posOffset.y;
+					z = double(Z) * posScale.z + posOffset.z;
+				} else {
+					laszip_read_point(laszip_reader);
+					laszip_get_coordinates(laszip_reader, coordinates);
+
+					// transfer las integer coordinates to new scale/offset/box values
+					x = coordinates[0];
+					y = coordinates[1];
+					z = coordinates[2];
+
+					X = int32_t((x - posOffset.x) / posScale.x);
+					Y = int32_t((y - posOffset.y) / posScale.y);
+					Z = int32_t((z - posOffset.z) / posScale.z);
+				}
 
 				{
-					// transfer las integer coordinates to new scale/offset/box values
-					double x = coordinates[0];
-					double y = coordinates[1];
-					double z = coordinates[2];
-
-					int32_t X = int32_t((x - posOffset.x) / posScale.x);
-					int32_t Y = int32_t((y - posOffset.y) / posScale.y);
-					int32_t Z = int32_t((z - posOffset.z) / posScale.z);
 
 					double ux = (double(X) * posScale.x + posOffset.x - min.x) / size.x;
 					double uy = (double(Y) * posScale.y + posOffset.y - min.y) / size.y;
@@ -249,7 +368,8 @@ namespace chunker_countsort_laszip {
 					bool inBox = ux >= 0.0 && uy >= 0.0 && uz >= 0.0;
 					inBox = inBox && ux <= upperBound && uy <= upperBound && uz <= upperBound;
 
-					if (!inBox) {
+					// points of a chunk may be a tiny bit outside the chunk box due to float errors, they go to the border cells.
+					if (!inBox && !isChunk) {
 						stringstream ss;
 						ss << "encountered point outside bounding box." << endl;
 						ss << "box.min: " << min.toString() << endl;
@@ -274,8 +394,10 @@ namespace chunker_countsort_laszip {
 
 			}
 
-			laszip_close_reader(laszip_reader);
-			laszip_destroy(laszip_reader);
+			if (!isChunk) {
+				laszip_close_reader(laszip_reader);
+				laszip_destroy(laszip_reader);
+			}
 
 			static int64_t pointsProcessed = 0;
 			pointsProcessed += task->numPoints;
@@ -294,6 +416,10 @@ namespace chunker_countsort_laszip {
 		// Sanity Check
 		bool hasInvalidFiles = false;
 		for_each(execution::par, sources.begin(), sources.end(), [&](Source& source){
+			if (isChunkFile(source.path)) {
+				return;
+			}
+
 			laszip_POINTER laszip_reader;
 			laszip_header* header;
 			laszip_BOOL request_reader = 1;
@@ -332,6 +458,27 @@ namespace chunker_countsort_laszip {
 		for (auto source : sources) {
 		//auto parallel = std::execution::par;
 		//for_each(parallel, paths.begin(), paths.end(), [&mtx, &sources](string path) {
+
+			if (isChunkFile(source.path)) {
+				int64_t bpp = outputAttributes.bytes;
+
+				for (ChunkBatch batch : getChunkBatches(source.path, bpp)) {
+					auto task = make_shared<Task>();
+					task->path = source.path;
+					task->firstPoint = 0;
+					task->firstByte = batch.firstByte;
+					task->numBytes = batch.numPoints * bpp;
+					task->numPoints = batch.numPoints;
+					task->bpp = bpp;
+					task->min = min;
+					task->max = max;
+					task->chunkBatch = batch;
+
+					pool.addTask(task);
+				}
+
+				continue;
+			}
 
 			laszip_POINTER laszip_reader;
 			laszip_header* header;
@@ -426,7 +573,72 @@ namespace chunker_countsort_laszip {
 		return std::move(grid);
 	}
 
-	void addBuckets(string targetDir, vector<shared_ptr<Buffer>>& newBuckets, bool compressChunks) {
+	// compresses points to one batch of a .br chunk
+	shared_ptr<Buffer> compressBatch(shared_ptr<Buffer> buffer) {
+
+		int quality = 5;
+		int lgwin = BROTLI_DEFAULT_WINDOW;
+		auto mode = BROTLI_DEFAULT_MODE;
+		uint8_t* input_buffer = buffer->data_u8;
+		size_t input_size = buffer->size;
+
+		size_t encoded_size = input_size * 1.5 + 1'000;
+		shared_ptr<Buffer> outputBuffer = make_shared<Buffer>(encoded_size);
+		uint8_t* encoded_buffer = outputBuffer->data_u8;
+
+		BROTLI_BOOL success = BROTLI_FALSE;
+
+		for (int i = 0; i < 5; i++) {
+			success = BrotliEncoderCompress(quality, lgwin, mode, input_size, input_buffer, &encoded_size, encoded_buffer);
+
+			if (success == BROTLI_TRUE) {
+				break;
+			} else {
+				encoded_size = (encoded_size + 1024) * 1.5;
+				outputBuffer = make_shared<Buffer>(encoded_size);
+				encoded_buffer = outputBuffer->data_u8;
+
+				logger::WARN("reserved encoded_buffer size was too small. Trying again with size " + formatNumber(encoded_size) + ".");
+			}
+		}
+
+		if (success == BROTLI_FALSE) {
+			// stringstream ss;
+			// ss << "failed to compress node " << node->name << ". aborting conversion." ;
+			// logger::ERROR(ss.str());
+
+			exit(123);
+		}
+
+		// let's store compressed and uncompressed size of each batch, 
+		// so that we know how much mem to allocate during decompression
+		uint64_t uncompressedeSize = buffer->size;
+		uint64_t compressedeSize = encoded_size;
+		shared_ptr<Buffer> out = make_shared<Buffer>(16 + encoded_size);
+		memcpy(out->data_u8 +  0, &uncompressedeSize, 8);
+		memcpy(out->data_u8 +  8, &compressedeSize, 8);
+		memcpy(out->data_u8 + 16, encoded_buffer, encoded_size);
+
+		float ratio = double(out->size) / double(buffer->size);
+
+		// println("available_in:  {}", available_in);
+		// println("available_out: {}", available_out);
+		// println("total_out: {}", total_out);
+		// println("outPath: {}", outPath);
+		int iRatio = int(100.0 * ratio);
+		//println("compression ratio: {} %", iRatio);
+		
+		//{ // DEBUG
+		//	lock_guard<mutex> lock(mtx_dbg_compress);
+
+		//	totalUncompressed += input_size;
+		//	totalCompressed += encoded_size;
+		//}
+
+		return out;
+	}
+
+	void addBuckets(string chunkDir, vector<shared_ptr<Buffer>>& newBuckets, bool compressChunks) {
 
 		for(int nodeIndex = 0; nodeIndex < nodes.size(); nodeIndex++){
 
@@ -438,74 +650,14 @@ namespace chunker_countsort_laszip {
 			auto buffer = newBuckets[nodeIndex];
 
 			if(!compressChunks){
-				string path = targetDir + "/chunks/" + node.id + ".bin";
+				string path = chunkDir + "/" + node.id + ".bin";
 
 				writer->write(path, buffer);
 			}else{
 				
-				string path = targetDir + "/chunks/" + node.id + ".br";
+				string path = chunkDir + "/" + node.id + ".br";
 
-				int quality = 5;
-				int lgwin = BROTLI_DEFAULT_WINDOW;
-				auto mode = BROTLI_DEFAULT_MODE;
-				uint8_t* input_buffer = buffer->data_u8;
-				size_t input_size = buffer->size;
-
-				size_t encoded_size = input_size * 1.5 + 1'000;
-				shared_ptr<Buffer> outputBuffer = make_shared<Buffer>(encoded_size);
-				uint8_t* encoded_buffer = outputBuffer->data_u8;
-
-				BROTLI_BOOL success = BROTLI_FALSE;
-
-				for (int i = 0; i < 5; i++) {
-					success = BrotliEncoderCompress(quality, lgwin, mode, input_size, input_buffer, &encoded_size, encoded_buffer);
-
-					if (success == BROTLI_TRUE) {
-						break;
-					} else {
-						encoded_size = (encoded_size + 1024) * 1.5;
-						outputBuffer = make_shared<Buffer>(encoded_size);
-						encoded_buffer = outputBuffer->data_u8;
-
-						logger::WARN("reserved encoded_buffer size was too small. Trying again with size " + formatNumber(encoded_size) + ".");
-					}
-				}
-
-				if (success == BROTLI_FALSE) {
-					// stringstream ss;
-					// ss << "failed to compress node " << node->name << ". aborting conversion." ;
-					// logger::ERROR(ss.str());
-
-					exit(123);
-				}
-
-				// let's store compressed and uncompressed size of each batch, 
-				// so that we know how much mem to allocate during decompression
-				uint64_t uncompressedeSize = buffer->size;
-				uint64_t compressedeSize = encoded_size;
-				shared_ptr<Buffer> out = make_shared<Buffer>(16 + encoded_size);
-				memcpy(out->data_u8 +  0, &uncompressedeSize, 8);
-				memcpy(out->data_u8 +  8, &compressedeSize, 8);
-				memcpy(out->data_u8 + 16, encoded_buffer, encoded_size);
-
-				float ratio = double(out->size) / double(buffer->size);
-
-				// println("available_in:  {}", available_in);
-				// println("available_out: {}", available_out);
-				// println("total_out: {}", total_out);
-				// println("outPath: {}", outPath);
-				int iRatio = int(100.0 * ratio);
-				//println("compression ratio: {} %", iRatio);
-				
-				//{ // DEBUG
-				//	lock_guard<mutex> lock(mtx_dbg_compress);
-
-				//	totalUncompressed += input_size;
-				//	totalCompressed += encoded_size;
-				//}
-				
-
-				writer->write(path, out);
+				writer->write(path, compressBatch(buffer));
 
 				// writer->write(path, buffer);
 			}
@@ -807,7 +959,7 @@ namespace chunker_countsort_laszip {
 		vector<Source> sources, 
 		Vector3 min, 
 		Vector3 max, 
-		string targetDir, 
+		string chunkDir, 
 		NodeLUT& lut, 
 		State& state, 
 		Attributes& outputAttributes, 
@@ -842,13 +994,14 @@ namespace chunker_countsort_laszip {
 			Vector3 min;
 			Vector3 max;
 			Attributes inputAttributes;
+			ChunkBatch chunkBatch;
 		};
 
 		mutex mtx_push_point;
 
 		printElapsedTime("distributePoints1", tStart);
 
-		auto processor = [&options, &mtx_push_point, &counters, targetDir, &state, tStart, &outputAttributes](shared_ptr<Task> task) {
+		auto processor = [&options, &mtx_push_point, &counters, chunkDir, &state, tStart, &outputAttributes](shared_ptr<Task> task) {
 
 			auto path = task->path;
 			auto batchSize = task->batchSize;
@@ -901,7 +1054,10 @@ namespace chunker_countsort_laszip {
 				}
 			}
 
-			{
+			if (isChunkFile(path)) {
+				// chunk points are already in the output attribute format
+				readChunkBatch(path, task->chunkBatch, bpp, data);
+			} else {
 				laszip_POINTER laszip_reader;
 				laszip_header* header;
 				laszip_point* point;
@@ -1063,7 +1219,7 @@ namespace chunker_countsort_laszip {
 			state.duration = now() - tStart;
 
 			auto tAddBuckets = now();
-			addBuckets(targetDir, buckets, options.compressChunks);
+			addBuckets(chunkDir, buckets, options.compressChunks);
 
 			// merge attribute metadata of this batch into global attribute metadata
 			for (int i = 0; i < outputAttributesCopy.list.size(); i++) {
@@ -1092,6 +1248,26 @@ namespace chunker_countsort_laszip {
 		TaskPool<Task> pool(numChunkerThreads, processor);
 
 		for (auto source: sources) {
+
+			if (isChunkFile(source.path)) {
+				for (ChunkBatch batch : getChunkBatches(source.path, outputAttributes.bytes)) {
+					auto task = make_shared<Task>();
+					task->maxBatchSize = batch.numPoints;
+					task->batchSize = batch.numPoints;
+					task->lut = &lut;
+					task->firstPoint = 0;
+					task->path = source.path;
+					task->scale = outputAttributes.posScale;
+					task->offset = outputAttributes.posOffset;
+					task->min = min;
+					task->max = max;
+					task->chunkBatch = batch;
+
+					pool.addTask(task);
+				}
+
+				continue;
+			}
 
 			laszip_POINTER laszip_reader;
 			laszip_header* header;
@@ -1358,6 +1534,264 @@ namespace chunker_countsort_laszip {
 		return {gridSize, lut};
 	}
 
+	// Maps points of a chunk with the same xyz to one point, like indexer::buildHierarchy() does with
+	// a node that can not be split. The chunk is kept unchanged if there are only few duplicates,
+	// or if it is still larger than maxChunkBytes without them.
+	// Returns true if duplicates were removed.
+	bool removeDuplicates(string path, int64_t bpp) {
+
+		// open addressing hash set of xyz. std::unordered_set allocates a node per point,
+		// which made this check take 20 to 60 seconds for chunks with tens of millions of distinct points.
+		struct Slot {
+			int32_t X, Y, Z;
+			int32_t used;
+		};
+
+		struct HashSet {
+			vector<Slot> slots = vector<Slot>(1 << 16);
+			int64_t size = 0;
+
+			bool insert(int32_t X, int32_t Y, int32_t Z, uint64_t hash) {
+				if (2 * (size + 1) > int64_t(slots.size())) {
+					vector<Slot> old = std::move(slots);
+					slots = vector<Slot>(old.size() * 2);
+					size = 0;
+
+					for (Slot& slot : old) {
+						if (slot.used) {
+							insert(slot.X, slot.Y, slot.Z, hashOf(slot.X, slot.Y, slot.Z));
+						}
+					}
+				}
+
+				uint64_t mask = slots.size() - 1;
+
+				for (uint64_t i = hash & mask;; i = (i + 1) & mask) {
+					Slot& slot = slots[i];
+
+					if (!slot.used) {
+						slot = {X, Y, Z, 1};
+						size++;
+
+						return true;
+					} else if (slot.X == X && slot.Y == Y && slot.Z == Z) {
+						return false;
+					}
+				}
+			}
+
+			static uint64_t hashOf(int32_t X, int32_t Y, int32_t Z) {
+				uint64_t h = (uint64_t(uint32_t(X)) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(uint32_t(Y)) * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t(uint32_t(Z)) * 0x165667B19E3779F9ull);
+
+				return h ^ (h >> 31);
+			}
+		};
+
+		// each thread owns the points whose hash falls into its partition, so a point is
+		// only compared with points of the same thread and the first one of each xyz is kept.
+		int64_t numThreads = numChunkerThreads;
+		vector<HashSet> sets(numThreads);
+
+		string distinctPath = path + ".distinct";
+		bool isCompressed = iEndsWith(path, ".br");
+		vector<ChunkBatch> batches = getChunkBatches(path, bpp);
+		int64_t numPoints = 0;
+		for (ChunkBatch& batch : batches) {
+			numPoints += batch.numPoints;
+		}
+
+		int64_t minDuplicates = maxPointsPerChunk / 2;
+		int64_t numUniquePoints = 0;
+		bool enoughDuplicates = true;
+
+		{
+			std::ofstream out(distinctPath, std::ios::binary);
+
+			// batches are read ahead, and the distinct points are compressed, while the current batch is checked
+			std::deque<std::future<vector<char>>> reading;
+			std::deque<std::future<shared_ptr<Buffer>>> writing;
+			int64_t numReadAhead = 8;
+
+			auto read = [&](ChunkBatch batch) {
+				vector<char> points(batch.numPoints * bpp);
+				readChunkBatch(path, batch, bpp, reinterpret_cast<uint8_t*>(points.data()));
+
+				return points;
+			};
+
+			auto writeUntilPendingBelow = [&](int64_t maxPending) {
+				while (int64_t(writing.size()) >= maxPending) {
+					auto buffer = writing.front().get();
+					writing.pop_front();
+					out.write(buffer->data_char, buffer->size);
+				}
+			};
+
+			for (int64_t i = 0; i < int64_t(batches.size()); i++) {
+
+				for (int64_t next = i + reading.size(); next < std::min(i + numReadAhead, int64_t(batches.size())); next++) {
+					reading.push_back(std::async(std::launch::async, read, batches[next]));
+				}
+
+				vector<char> batch = reading.front().get();
+				reading.pop_front();
+				int64_t numInBatch = batches[i].numPoints;
+
+				vector<uint8_t> isDistinct(numInBatch);
+				vector<uint64_t> hashes(numInBatch);
+
+				// hashes are computed once, then each thread inserts the points of its partition
+				auto inParallel = [&](auto work) {
+					vector<std::thread> threads;
+					for (int64_t t = 0; t < numThreads; t++) {
+						threads.emplace_back(work, t);
+					}
+					for (auto& thread : threads) {
+						thread.join();
+					}
+				};
+
+				inParallel([&](int64_t t) {
+					for (int64_t i = t * numInBatch / numThreads; i < (t + 1) * numInBatch / numThreads; i++) {
+						int32_t XYZ[3];
+						memcpy(XYZ, batch.data() + i * bpp, sizeof(XYZ));
+						hashes[i] = HashSet::hashOf(XYZ[0], XYZ[1], XYZ[2]);
+					}
+				});
+
+				inParallel([&](int64_t t) {
+					for (int64_t i = 0; i < numInBatch; i++) {
+						if ((hashes[i] >> 40) % numThreads == t) {
+							int32_t XYZ[3];
+							memcpy(XYZ, batch.data() + i * bpp, sizeof(XYZ));
+							isDistinct[i] = sets[t].insert(XYZ[0], XYZ[1], XYZ[2], hashes[i]);
+						}
+					}
+				});
+
+				int64_t numDistinct = std::count(isDistinct.begin(), isDistinct.end(), 1);
+
+				if (numDistinct > 0) {
+					auto distinct = make_shared<Buffer>(numDistinct * bpp);
+					for (int64_t i = 0; i < numInBatch; i++) {
+						if (isDistinct[i]) {
+							distinct->write(batch.data() + i * bpp, bpp);
+						}
+					}
+
+					writing.push_back(std::async(std::launch::async, [distinct, isCompressed]() {
+						return isCompressed ? compressBatch(distinct) : distinct;
+					}));
+					writeUntilPendingBelow(numReadAhead);
+				}
+
+				numUniquePoints += numDistinct;
+
+				// stop early if the remaining points can not add enough duplicates, or if the chunk
+				// would still be larger than maxChunkBytes without them, it is split then anyway.
+				bool fewDuplicates = numPoints - numUniquePoints < minDuplicates;
+				bool stillTooLarge = numUniquePoints * bpp > maxChunkBytes;
+				if (fewDuplicates || stillTooLarge) {
+					enoughDuplicates = false;
+
+					break;
+				}
+			}
+
+			writeUntilPendingBelow(1);
+			out.close();
+
+			// don't replace the chunk with an incomplete one, e.g. if the disk is full
+			if (enoughDuplicates && !out) {
+				logger::ERROR("failed to write " + distinctPath);
+				exit(123);
+			}
+		}
+
+		if (!enoughDuplicates) {
+			fs::remove(distinctPath);
+
+			return false;
+		}
+
+		stringstream msg;
+		msg << "Too many duplicate points were encountered in chunk " << path << ". #points: " << numPoints;
+		msg << ", #unique points: " << numUniquePoints << endl;
+		msg << "Duplicates inside chunk will be dropped! ";
+		logger::WARN(msg.str());
+
+		fs::rename(distinctPath, path);
+
+		return true;
+	}
+
+	// Splits chunks larger than maxChunkBytes (uncompressed) by running the count and distribute passes on them.
+	// The chunks of chunk <id> are created in <chunkDir>/<id>/ and then moved to <chunkDir>,
+	// e.g. r00000 of r062665467 becomes r06266546700000.
+	// Expects that a chunk larger than maxChunkBytes has more than maxPointsPerChunk points, i.e. up to 150 bytes per point.
+	void splitLargeChunks(Options& options, string chunkDir, Vector3 min, Vector3 max, State& state, Attributes& outputAttributes, Monitor* monitor) {
+
+		int64_t bpp = outputAttributes.bytes;
+		double cubeSize = (max - min).max();
+		string extension = options.compressChunks ? ".br" : ".bin";
+
+		// <nodes> holds the chunks of the last distribute pass
+		vector<string> largeChunks;
+		auto addLargeChunks = [&](string parentID) {
+			for (auto& node : nodes) {
+				if (node.numPoints * bpp > maxChunkBytes) {
+					largeChunks.push_back(parentID + node.id.substr(1));
+				}
+			}
+		};
+
+		addLargeChunks("r");
+
+		while (!largeChunks.empty()) {
+			string id = largeChunks.back();
+			largeChunks.pop_back();
+
+			string path = chunkDir + "/" + id + extension;
+
+			logger::INFO("splitting chunk " + id + ", file size: " + formatNumber(fs::file_size(path)) + " bytes");
+
+			// points with the same xyz can not be split, map them to one point first.
+			// The chunk is only split if it is still too large without them.
+			if (removeDuplicates(path, bpp)) {
+				continue;
+			}
+
+			// bounding box of the chunk, the same way indexer::getChunks() computes it
+			BoundingBox box(min, min + cubeSize);
+			for (int i = 1; i < id.size(); i++) {
+				box = childBoundingBoxOf(box.min, box.max, id[i] - '0');
+			}
+
+			Source source;
+			source.path = path;
+			vector<Source> chunkSources = { source };
+
+			nodes.clear();
+			auto grid = countPointsInCells(chunkSources, box.min, box.max, gridSize, state, outputAttributes, monitor);
+			auto lut = createLUT(grid, gridSize);
+
+			string subChunkDir = chunkDir + "/" + id;
+			fs::create_directories(subChunkDir);
+
+			distributePoints(options, chunkSources, box.min, box.max, subChunkDir, lut, state, outputAttributes, monitor);
+
+			fs::remove(path);
+
+			for (auto& node : nodes) {
+				fs::rename(subChunkDir + "/" + node.id + extension, chunkDir + "/" + id + node.id.substr(1) + extension);
+			}
+
+			fs::remove(subChunkDir);
+
+			addLargeChunks(id);
+		}
+	}
+
 	void doChunking(
 		Options& options,
 		vector<Source> sources, 
@@ -1389,7 +1823,8 @@ namespace chunker_countsort_laszip {
 			fs::create_directories(dir);
 
 			for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-				std::filesystem::remove(entry);
+				// remove_all, a run that was stopped while splitting leaves a directory
+				std::filesystem::remove_all(entry);
 			}
 		}
 
@@ -1402,12 +1837,23 @@ namespace chunker_countsort_laszip {
 			auto lut = createLUT(grid, gridSize);
 
 			state.currentPass = 2;
-			distributePoints(options, sources, min, max, targetDir, lut, state, outputAttributes, monitor);
+			distributePoints(options, sources, min, max, targetDir + "/chunks", lut, state, outputAttributes, monitor);
 
 			{
 				double duration = now() - tStartDistribute;
 				state.values["duration(chunking-distribute)"] = formatNumber(duration, 3);
 			}
+		}
+
+		{ // SPLIT
+			auto tStartSplit = now();
+			// splitLargeChunks() counts again, keep the duration of counting the input
+			string durationCount = state.values["duration(chunking-count)"];
+
+			splitLargeChunks(options, targetDir + "/chunks", min, max, state, outputAttributes, monitor);
+
+			state.values["duration(chunking-count)"] = durationCount;
+			state.values["duration(chunking-split)"] = formatNumber(now() - tStartSplit, 3);
 		}
 		
 
