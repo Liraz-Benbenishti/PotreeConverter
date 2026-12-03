@@ -13,6 +13,7 @@
 #include "PotreeConverter.h"
 #include "logger.h"
 #include "Monitor.h"
+#include "S3Input.h"
 
 #include "arguments/Arguments.hpp"
 
@@ -71,6 +72,12 @@ Options parseArguments(int argc, char** argv) {
 
 		string sourcepath = source[0];
 		fs::path path(sourcepath);
+
+		if (isS3Path(sourcepath)) {
+			logger::ERROR("--outdir is required for s3:// input: " + sourcepath);
+
+			exit(123);
+		}
 
 		//cout << fs::canonical(source[0]) << endl;
 		//exit(123);
@@ -178,7 +185,11 @@ Curated curateSources(vector<string> paths) {
 
 	vector<string> expanded;
 	for (auto path : paths) {
-		if (fs::is_directory(path)) {
+		if (isS3Path(path)) {
+			if (iEndsWith(path, "las") || iEndsWith(path, "laz")) {
+				expanded.push_back(path);
+			}
+		} else if (fs::is_directory(path)) {
 			for (auto& entry : fs::directory_iterator(path)) {
 				string str = entry.path().string();
 
@@ -208,7 +219,7 @@ Curated curateSources(vector<string> paths) {
 	for_each(parallel, paths.begin(), paths.end(), [&mtx, &sources](string path) {
 
 		auto header = loadLasHeader(path);
-		auto filesize = fs::file_size(path);
+		auto filesize = isS3Path(path) ? s3FileSize(path) : fs::file_size(path);
 
 		Vector3 min = { header.min.x, header.min.y, header.min.z };
 		Vector3 max = { header.max.x, header.max.y, header.max.z };

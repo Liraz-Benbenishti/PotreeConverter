@@ -2,6 +2,7 @@
 #include "LasLoader/LasLoader.h"
 
 #include "laszip/laszip_api.h"
+#include "S3Input.h"
 
 
 LasTypeInfo lasTypeInfo(int typeID) {
@@ -79,7 +80,7 @@ LasHeader loadLasHeader(string path) {
 
 	laszip_create(&laszip_reader);
 	laszip_request_compatibility_mode(laszip_reader, request_reader);
-	laszip_open_reader(laszip_reader, path.c_str(), &is_compressed);
+	openLaszipReader(laszip_reader, path, &is_compressed);
 	laszip_get_header_pointer(laszip_reader, &header);
 
 	LasHeader result;
@@ -122,7 +123,7 @@ LasHeader loadLasHeader(string path) {
 
 
 
-	laszip_close_reader(laszip_reader);
+	closeLaszipReader(laszip_reader);
 	laszip_destroy(laszip_reader);
 
 	return result;

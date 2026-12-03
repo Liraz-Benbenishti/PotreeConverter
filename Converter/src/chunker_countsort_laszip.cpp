@@ -21,6 +21,7 @@
 
 #include "json/json.hpp"
 #include "laszip/laszip_api.h"
+#include "S3Input.h"
 #include "LasLoader/LasLoader.h"
 #include "PotreeConverter.h"
 #include "logger.h"
@@ -200,7 +201,7 @@ namespace chunker_countsort_laszip {
 
 				laszip_create(&laszip_reader);
 				laszip_request_compatibility_mode(laszip_reader, request_reader);
-				laszip_open_reader(laszip_reader, path.c_str(), &is_compressed);
+				openLaszipReader(laszip_reader, path, &is_compressed, task->firstPoint, task->numPoints);
 				auto result = laszip_seek_point(laszip_reader, task->firstPoint);
 
 				if (result != 0) {
@@ -274,7 +275,7 @@ namespace chunker_countsort_laszip {
 
 			}
 
-			laszip_close_reader(laszip_reader);
+			closeLaszipReader(laszip_reader);
 			laszip_destroy(laszip_reader);
 
 			static int64_t pointsProcessed = 0;
@@ -301,7 +302,7 @@ namespace chunker_countsort_laszip {
 
 			laszip_create(&laszip_reader);
 			laszip_request_compatibility_mode(laszip_reader, request_reader);
-			laszip_open_reader(laszip_reader, source.path.c_str(), &is_compressed);
+			openLaszipReader(laszip_reader, source.path, &is_compressed);
 			laszip_get_header_pointer(laszip_reader, &header);
 
 			// Check if chunk table is corrupted.
@@ -318,7 +319,7 @@ namespace chunker_countsort_laszip {
 				hasInvalidFiles = true;
 			}
 
-			laszip_close_reader(laszip_reader);
+			closeLaszipReader(laszip_reader);
 			laszip_destroy(laszip_reader);
 		});
 
@@ -343,7 +344,7 @@ namespace chunker_countsort_laszip {
 				laszip_BOOL is_compressed = iEndsWith(source.path, ".laz") ? 1 : 0;
 
 				laszip_request_compatibility_mode(laszip_reader, request_reader);
-				laszip_open_reader(laszip_reader, source.path.c_str(), &is_compressed);
+				openLaszipReader(laszip_reader, source.path, &is_compressed);
 				laszip_get_header_pointer(laszip_reader, &header);
 
 				// Check if chunk table is corrupted.
@@ -401,7 +402,7 @@ namespace chunker_countsort_laszip {
 				numRead += batchSize;
 			}
 
-			laszip_close_reader(laszip_reader);
+			closeLaszipReader(laszip_reader);
 			laszip_destroy(laszip_reader);
 		}
 
@@ -917,7 +918,7 @@ namespace chunker_countsort_laszip {
 
 				laszip_create(&laszip_reader);
 				laszip_request_compatibility_mode(laszip_reader, request_reader);
-				laszip_open_reader(laszip_reader, path.c_str(), &is_compressed);
+				openLaszipReader(laszip_reader, path, &is_compressed, task->firstPoint, task->batchSize);
 				laszip_get_header_pointer(laszip_reader, &header);
 				laszip_get_point_pointer(laszip_reader, &point);
 
@@ -965,7 +966,7 @@ namespace chunker_countsort_laszip {
 
 				pointFormat = header->point_data_format;
 
-				laszip_close_reader(laszip_reader);
+				closeLaszipReader(laszip_reader);
 				laszip_destroy(laszip_reader);
 			}
 
@@ -1107,7 +1108,7 @@ namespace chunker_countsort_laszip {
 
 				laszip_create(&laszip_reader);
 				laszip_request_compatibility_mode(laszip_reader, request_reader);
-				laszip_open_reader(laszip_reader, source.path.c_str(), &is_compressed);
+				openLaszipReader(laszip_reader, source.path, &is_compressed);
 				laszip_get_header_pointer(laszip_reader, &header);
 			}
 
@@ -1148,7 +1149,7 @@ namespace chunker_countsort_laszip {
 				numRead += numToRead;
 			}
 
-			laszip_close_reader(laszip_reader);
+			closeLaszipReader(laszip_reader);
 			laszip_destroy(laszip_reader);
 
 		}

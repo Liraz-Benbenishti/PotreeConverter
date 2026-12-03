@@ -23,6 +23,7 @@ set(HEADER_FILES
 	./Converter/include/Vector3.h
 	./Converter/include/PotreeConverter.h
 	./Converter/include/logger.h
+	./Converter/include/S3Input.h
 	./Converter/modules/LasLoader/LasLoader.h
 	./Converter/modules/unsuck/unsuck.hpp
 )
@@ -34,6 +35,7 @@ add_executable(PotreeConverter
 	./Converter/src/logger.cpp
 	./Converter/src/VBuffer.cpp
 	./Converter/src/Writer.cpp
+	./Converter/src/S3Input.cpp
 	./Converter/modules/LasLoader/LasLoader.cpp
 	./Converter/modules/unsuck/unsuck_platform_specific.cpp
 	${HEADER_FILES}
@@ -47,6 +49,19 @@ set(BROTLI_DIR "${PROJECT_SOURCE_DIR}/Converter/libs/brotli")
 add_subdirectory(${BROTLI_DIR})
 target_link_libraries(PotreeConverter brotlienc-static)
 target_link_libraries(PotreeConverter brotlidec-static)
+
+# Optional: read s3:// input files through the MinIO C++ SDK (https://github.com/minio/minio-cpp).
+# Without it, the converter builds as before and rejects s3:// paths.
+# (miniocpp's installed config references httplib::httplib before it looks for it, so find httplib first.)
+find_package(httplib CONFIG QUIET)
+find_package(miniocpp CONFIG QUIET)
+if (miniocpp_FOUND)
+	message(STATUS "miniocpp found: s3:// input enabled")
+	target_compile_definitions(PotreeConverter PRIVATE POTREE_WITH_S3)
+	target_link_libraries(PotreeConverter miniocpp::miniocpp)
+else()
+	message(STATUS "miniocpp not found: s3:// input disabled")
+endif()
 
 
 target_include_directories(PotreeConverter PRIVATE "./Converter/include")
